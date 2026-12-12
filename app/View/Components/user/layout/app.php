@@ -8,7 +8,7 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Support\Facades\Route;
 use Illuminate\View\Component;
 
-class App extends Component
+class app extends Component
 {
     public string $title;
     public array $menu;

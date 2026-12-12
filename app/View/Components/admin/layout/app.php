@@ -1,6 +1,6 @@
 <?php
 
-namespace App\View\Components\Admin\Layout;
+namespace App\View\Components\admin\layout;
 
 use App\Support\Admin\AdminMenu;
 use Closure;
@@ -8,7 +8,7 @@ use Illuminate\Contracts\View\View;
 use Illuminate\View\Component;
 use Illuminate\Support\Facades\Route;
 
-class App extends Component
+class app extends Component
 {
     public string $title;
     public array $globalMenu;

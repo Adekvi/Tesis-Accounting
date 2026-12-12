@@ -5,6 +5,7 @@ namespace App\Services;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 use MongoDB\Laravel\Schema\Blueprint as MongoBlueprint;
+use MongoDB\Laravel\Schema\Builder as MongoSchemaBuilder;
 
 /**
  * Menerjemahkan 1 skema kanonik (database/schema/canonical/*.json) menjadi:
@@ -57,7 +58,10 @@ class SchemaCompiler
 
     public function compileMongo(string $entity, array $schema): void
     {
-        if (Schema::connection('tenant')->hasCollection($entity)) {
+        /** @var MongoSchemaBuilder $mongoSchema */
+        $mongoSchema = Schema::connection('tenant');
+
+        if ($mongoSchema->hasCollection($entity)) {
             return;
         }
 
@@ -67,15 +71,12 @@ class SchemaCompiler
         foreach ($schema['fields'] as $name => $def) {
             $properties[$name] = $this->mongoBsonType($def);
 
-            // Primary key TETAP wajib diisi (bukan dikecualikan) —
-            // yang boleh dikecualikan dari required hanya field yang
-            // memang nullable menurut skema kanonik.
             if (empty($def['nullable'])) {
                 $required[] = $name;
             }
         }
 
-        Schema::connection('tenant')->create($entity, function (MongoBlueprint $collection) use ($schema) {
+        $mongoSchema->create($entity, function (MongoBlueprint $collection) use ($schema) {
             foreach ($schema['fields'] as $name => $def) {
                 if (! empty($def['primary_key'])) {
                     $collection->unique($name);
@@ -89,8 +90,6 @@ class SchemaCompiler
                     'properties' => $properties,
                 ],
             ],
-            // 'moderate': dokumen lama (sebelum validator dipasang) tidak divalidasi ulang saat diupdate.
-            // Cocok selama skema kanonik masih berkembang di tahap riset ini.
             'validationLevel' => 'moderate',
             'validationAction' => 'error',
         ]);
