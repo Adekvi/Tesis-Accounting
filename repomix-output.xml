@@ -44,6 +44,7 @@ The content is organized as follows:
 app/
   Console/
     Commands/
+      GenerateApiKey.php
       ProvisionTenant.php
   Http/
     Controllers/
@@ -62,6 +63,7 @@ app/
           RendersUserPage.php
       Controller.php
       LandingController.php
+      TransaksiController.php
     Middleware/
       Admin/
         RoleGate.php
@@ -74,6 +76,11 @@ app/
   Providers/
     AppServiceProvider.php
   Services/
+    Accounting/
+      JournalRules.php
+      LedgerReader.php
+      PostingService.php
+      PpnCalculator.php
     SchemaCompiler.php
   Support/
     Admin/
@@ -81,6 +88,7 @@ app/
     User/
       UserMenu.php
     TenantConnectionResolver.php
+    TenantValue.php
   View/
     Components/
       admin/
@@ -125,6 +133,7 @@ bootstrap/
   app.php
   providers.php
 config/
+  accounting.php
   app.php
   auth.php
   cache.php
@@ -133,6 +142,7 @@ config/
   logging.php
   mail.php
   queue.php
+  sanctum.php
   services.php
   session.php
 database/
@@ -145,12 +155,14 @@ database/
     0001_01_01_000000_create_users_table.php
     0001_01_01_000001_create_cache_table.php
     0001_01_01_000002_create_jobs_table.php
+    2026_12_12_125254_create_personal_access_tokens_table.php
   schema/
     canonical/
       akun.json
       jurnal.json
       pajak_transaksi.json
       toko.json
+      transaksi.json
   seeders/
     DatabaseSeeder.php
   .gitignore
@@ -232,6 +244,7 @@ routes/
     admin.php
     auth.php
     user.php
+  api.php
   console.php
   web.php
 tests/
@@ -254,6 +267,981 @@ vite.config.js
 
 <files>
 This section contains the contents of the repository's files.
+
+<file path="app/Console/Commands/GenerateApiKey.php">
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Central\Toko;
+use Illuminate\Console\Command;
+use Illuminate\Support\Str;
+
+class GenerateApiKey extends Command
+{
+    protected $signature = 'tenant:apikey
+        {toko_id : UUID toko pada tabel tokos}
+        {--revoke-existing : Cabut semua API key aktif toko ini sebelum membuat yang baru}';
+
+    protected $description = 'Membuat API key baru untuk toko (plaintext hanya tampil sekali; yang disimpan hanya hash SHA-256)';
+
+    public function handle(): int
+    {
+        $id = (string) $this->argument('toko_id');
+
+        if (! Str::isUuid($id)) {
+            $this->error('toko_id harus berupa UUID (lihat kolom id di tabel tokos).');
+            return self::FAILURE;
+        }
+
+        $toko = Toko::find($id);
+        if (! $toko) {
+            $this->error('Toko tidak ditemukan.');
+            return self::FAILURE;
+        }
+
+        if ($toko->status !== 'active') {
+            $this->warn("Status toko masih '{$toko->status}'. ResolveTenant menolak request sampai statusnya 'active' (jalankan tenant:provision dulu).");
+        }
+
+        if ($this->option('revoke-existing')) {
+            $dicabut = $toko->apiKeys()->whereNull('revoked_at')->update(['revoked_at' => now()]);
+            $this->line("  {$dicabut} API key lama dicabut.");
+        }
+
+        $plaintext = 'apk_' . Str::random(48);
+        $toko->apiKeys()->create(['key_hash' => hash('sha256', $plaintext)]);
+
+        $this->info("API key untuk toko '{$toko->nama_toko}' ({$toko->engine_db}) berhasil dibuat.");
+        $this->newLine();
+        $this->line($plaintext);
+        $this->newLine();
+        $this->warn('Simpan sekarang — key ini TIDAK bisa ditampilkan lagi. Kirim lewat header X-API-KEY.');
+
+        return self::SUCCESS;
+    }
+}
+</file>
+
+<file path="app/Http/Controllers/TransaksiController.php">
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Services\Accounting\JournalRules;
+use App\Services\Accounting\LedgerReader;
+use App\Services\Accounting\PostingService;
+use DomainException;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+use InvalidArgumentException;
+
+class TransaksiController extends Controller
+{
+    public function __construct(
+        private readonly PostingService $posting,
+        private readonly LedgerReader $ledger,
+    ) {}
+
+    /** POST /api/transaksi — posting transaksi -> jurnal double-entry + pajak. */
+    public function store(Request $request): JsonResponse
+    {
+        $nominal = ['regex:/^\d{1,16}(\.\d{1,2})?$/']; // maks 18 digit, 2 desimal (DECIMAL 18,2)
+
+        $data = $request->validate([
+            'tanggal' => ['required', 'date_format:Y-m-d'],
+            'jenis' => ['required', Rule::in(JournalRules::JENIS)],
+            'metode_bayar' => ['required', Rule::in(JournalRules::METODE)],
+            'subtotal' => ['required', ...$nominal],
+            'kena_ppn' => ['sometimes', 'boolean'],
+            'hpp' => ['nullable', ...$nominal],
+            'pihak' => ['nullable', 'string', 'max:100'],
+            'keterangan' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        try {
+            $hasil = $this->posting->post($data);
+        } catch (InvalidArgumentException | DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(['data' => $hasil], 201);
+    }
+
+    /** GET /api/transaksi/{id} — penelusuran transaksi -> jurnal -> pajak. */
+    public function show(string $id): JsonResponse
+    {
+        $hasil = $this->ledger->telusur($id);
+        abort_if($hasil === null, 404, 'Transaksi tidak ditemukan.');
+
+        return response()->json(['data' => $hasil]);
+    }
+
+    /** GET /api/neraca-saldo — total debit/kredit per akun + cek keseimbangan. */
+    public function neracaSaldo(): JsonResponse
+    {
+        return response()->json(['data' => $this->ledger->neracaSaldo()]);
+    }
+}
+</file>
+
+<file path="app/Services/Accounting/JournalRules.php">
+<?php
+
+namespace App\Services\Accounting;
+
+use Brick\Math\BigDecimal;
+
+/**
+ * Aturan jurnal otomatis (rule-based): jenis transaksi + metode bayar -> baris
+ * debit/kredit. Murni logika (tanpa akses database), sehingga hasilnya sama
+ * untuk MySQL, PostgreSQL, maupun MongoDB.
+ *
+ * Konvensi:
+ *  - subtotal = harga jual/beli SEBELUM PPN; total = subtotal + ppn
+ *  - metode 'cash' -> akun Kas, 'transfer' -> akun Bank, 'kredit' -> Hutang
+ *    (keluarga pembelian) atau Piutang (keluarga penjualan)
+ *  - hpp (opsional, hanya penjualan/retur_jual) mengakui harga pokok penjualan
+ *    sekaligus mengurangi/menambah persediaan
+ */
+class JournalRules
+{
+    public const JENIS = [
+        'pembelian',
+        'penjualan',
+        'retur_beli',
+        'retur_jual',
+        'pelunasan_beli',
+        'pelunasan_jual',
+    ];
+
+    public const METODE = ['cash', 'transfer', 'kredit'];
+
+    /** Nilai enum jurnal.sumber_transaksi untuk tiap jenis transaksi. */
+    public static function sumber(string $jenis): string
+    {
+        return match ($jenis) {
+            'pembelian' => 'pembelian',
+            'penjualan' => 'penjualan',
+            'retur_beli', 'retur_jual' => 'retur',
+            'pelunasan_beli', 'pelunasan_jual' => 'pelunasan',
+            default => throw new \InvalidArgumentException("Jenis transaksi '{$jenis}' tidak dikenal."),
+        };
+    }
+
+    /**
+     * @return list<array{kode_akun: string, debit: BigDecimal, kredit: BigDecimal, keterangan: string}>
+     */
+    public static function build(
+        string $jenis,
+        string $metode,
+        BigDecimal $subtotal,
+        BigDecimal $ppn,
+        BigDecimal $total,
+        ?BigDecimal $hpp = null,
+    ): array {
+        $coa = config('accounting.coa');
+        $likuid = $metode === 'transfer' ? $coa['bank'] : $coa['kas'];
+
+        $lines = [];
+        $add = function (string $akun, string $sisi, BigDecimal $nilai, string $ket) use (&$lines): void {
+            if ($nilai->isZero()) {
+                return; // baris bernilai nol (mis. PPN 0) tidak dijurnalkan
+            }
+            $lines[] = [
+                'kode_akun' => $akun,
+                'debit' => $sisi === 'D' ? $nilai : BigDecimal::zero(),
+                'kredit' => $sisi === 'K' ? $nilai : BigDecimal::zero(),
+                'keterangan' => $ket,
+            ];
+        };
+
+        $lawanBeli = $metode === 'kredit' ? $coa['hutang'] : $likuid;
+        $lawanJual = $metode === 'kredit' ? $coa['piutang'] : $likuid;
+
+        switch ($jenis) {
+            case 'pembelian':
+                $add($coa['persediaan'], 'D', $subtotal, 'Pembelian - persediaan');
+                $add($coa['ppn_masukan'], 'D', $ppn, 'Pembelian - PPN masukan');
+                $add($lawanBeli, 'K', $total, 'Pembelian - pembayaran/hutang');
+                break;
+
+            case 'retur_beli':
+                $add($lawanBeli, 'D', $total, 'Retur beli - pengembalian dana/hutang');
+                $add($coa['persediaan'], 'K', $subtotal, 'Retur beli - persediaan');
+                $add($coa['ppn_masukan'], 'K', $ppn, 'Retur beli - PPN masukan');
+                break;
+
+            case 'pelunasan_beli':
+                $add($coa['hutang'], 'D', $total, 'Pelunasan hutang dagang');
+                $add($likuid, 'K', $total, 'Pelunasan hutang - pembayaran');
+                break;
+
+            case 'penjualan':
+                $add($lawanJual, 'D', $total, 'Penjualan - penerimaan/piutang');
+                $add($coa['penjualan'], 'K', $subtotal, 'Penjualan - pendapatan');
+                $add($coa['ppn_keluaran'], 'K', $ppn, 'Penjualan - PPN keluaran');
+                if ($hpp !== null) {
+                    $add($coa['hpp'], 'D', $hpp, 'Penjualan - harga pokok');
+                    $add($coa['persediaan'], 'K', $hpp, 'Penjualan - persediaan keluar');
+                }
+                break;
+
+            case 'retur_jual':
+                $add($coa['penjualan'], 'D', $subtotal, 'Retur jual - pendapatan');
+                $add($coa['ppn_keluaran'], 'D', $ppn, 'Retur jual - PPN keluaran');
+                $add($lawanJual, 'K', $total, 'Retur jual - pengembalian dana/piutang');
+                if ($hpp !== null) {
+                    $add($coa['persediaan'], 'D', $hpp, 'Retur jual - persediaan kembali');
+                    $add($coa['hpp'], 'K', $hpp, 'Retur jual - koreksi harga pokok');
+                }
+                break;
+
+            case 'pelunasan_jual':
+                $add($likuid, 'D', $total, 'Pelunasan piutang - penerimaan');
+                $add($coa['piutang'], 'K', $total, 'Pelunasan piutang dagang');
+                break;
+
+            default:
+                throw new \InvalidArgumentException("Jenis transaksi '{$jenis}' tidak dikenal.");
+        }
+
+        return $lines;
+    }
+}
+</file>
+
+<file path="app/Services/Accounting/LedgerReader.php">
+<?php
+
+namespace App\Services\Accounting;
+
+use App\Support\TenantValue;
+use Brick\Math\BigDecimal;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Pembacaan data akuntansi pada koneksi 'tenant'. Seluruh keluaran dinormalisasi lewat
+ * TenantValue sehingga JSON-nya identik di MySQL, PostgreSQL, dan MongoDB — dasar
+ * pengujian kesetaraan antar-engine.
+ *
+ * CATATAN: neracaSaldo() mengagregasi di PHP (ambil semua baris jurnal) agar sederhana
+ * dan setara antar-engine untuk VERIFIKASI. Agregasi yang efisien per-engine
+ * (GROUP BY / $group) adalah bagian Fase 3, bukan di sini.
+ */
+class LedgerReader
+{
+    /** Penelusuran: transaksi sumber -> baris jurnal -> baris pajak. */
+    public function telusur(string $transaksiId): ?array
+    {
+        $conn = DB::connection('tenant');
+
+        $trx = $conn->table('transaksi')->where('id', $transaksiId)->first();
+        if ($trx === null) {
+            return null;
+        }
+
+        $jurnal = $conn->table('jurnal')->where('referensi_id', $transaksiId)->get()
+            ->map(fn($r) => TenantValue::normalize($r, ['debit', 'kredit'], ['tanggal']))
+            ->sortBy([['kode_akun', 'asc'], ['id', 'asc']])
+            ->values()
+            ->all();
+
+        $pajak = $conn->table('pajak_transaksi')->where('transaksi_id', $transaksiId)->get()
+            ->map(fn($r) => TenantValue::normalize($r, ['dasar_pengenaan', 'tarif_persen', 'nilai_pajak']))
+            ->values()
+            ->all();
+
+        $debit = BigDecimal::zero();
+        $kredit = BigDecimal::zero();
+        foreach ($jurnal as $j) {
+            $debit = $debit->plus($j['debit']);
+            $kredit = $kredit->plus($j['kredit']);
+        }
+
+        return [
+            'transaksi' => TenantValue::normalize($trx, ['subtotal', 'ppn', 'total', 'hpp'], ['tanggal']),
+            'jurnal' => $jurnal,
+            'pajak' => $pajak,
+            'jurnal_seimbang' => $jurnal !== [] && $debit->isEqualTo($kredit),
+        ];
+    }
+
+    /** Neraca saldo: total debit/kredit & saldo per akun, plus pemeriksaan keseimbangan global. */
+    public function neracaSaldo(): array
+    {
+        $conn = DB::connection('tenant');
+
+        $akun = $conn->table('akun')->get()->keyBy('kode_akun');
+
+        $per = [];
+        foreach ($conn->table('jurnal')->where('status', 'posted')->get() as $row) {
+            $r = TenantValue::normalize($row, ['debit', 'kredit']);
+            $k = $r['kode_akun'];
+            $per[$k]['debit'] = ($per[$k]['debit'] ?? BigDecimal::zero())->plus($r['debit']);
+            $per[$k]['kredit'] = ($per[$k]['kredit'] ?? BigDecimal::zero())->plus($r['kredit']);
+        }
+        ksort($per);
+
+        $totalD = BigDecimal::zero();
+        $totalK = BigDecimal::zero();
+        $rows = [];
+        foreach ($per as $kode => $v) {
+            $a = (array) ($akun[$kode] ?? []);
+            $normalDebit = ($a['saldo_normal'] ?? 'debit') === 'debit';
+            $saldo = $normalDebit ? $v['debit']->minus($v['kredit']) : $v['kredit']->minus($v['debit']);
+
+            $rows[] = [
+                'kode_akun' => $kode,
+                'nama_akun' => $a['nama_akun'] ?? null,
+                'saldo_normal' => $a['saldo_normal'] ?? null,
+                'debit' => TenantValue::toMoney($v['debit']),
+                'kredit' => TenantValue::toMoney($v['kredit']),
+                'saldo' => TenantValue::toMoney($saldo),
+            ];
+            $totalD = $totalD->plus($v['debit']);
+            $totalK = $totalK->plus($v['kredit']);
+        }
+
+        return [
+            'akun' => $rows,
+            'total_debit' => TenantValue::toMoney($totalD),
+            'total_kredit' => TenantValue::toMoney($totalK),
+            'seimbang' => $rows !== [] && $totalD->isEqualTo($totalK),
+        ];
+    }
+}
+</file>
+
+<file path="app/Services/Accounting/PostingService.php">
+<?php
+
+namespace App\Services\Accounting;
+
+use App\Support\TenantValue;
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
+use Carbon\CarbonImmutable;
+use DomainException;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+
+/**
+ * Memposting 1 transaksi operasional menjadi:
+ *   transaksi (header) -> jurnal (baris debit/kredit, seimbang) -> pajak_transaksi (PPN)
+ * pada koneksi 'tenant' yang sudah di-bind ResolveTenant. Kode yang sama berjalan di
+ * MySQL, PostgreSQL, dan MongoDB; perbedaan engine disembunyikan di TenantValue.
+ *
+ * Konvensi pajak: pajak_transaksi.dasar_pengenaan & nilai_pajak BERTANDA — retur dicatat
+ * negatif, sehingga SUM per periode/arah langsung menghasilkan nilai netto.
+ */
+class PostingService
+{
+    public function __construct(private readonly PpnCalculator $ppnCalculator) {}
+
+    /**
+     * @param  array{tanggal:string, jenis:string, metode_bayar:string, subtotal:string|int|float,
+     *               kena_ppn?:bool, hpp?:string|int|float|null, pihak?:?string, keterangan?:?string}  $in
+     * @return array<string, mixed>
+     *
+     * @throws InvalidArgumentException|DomainException  untuk input/aturan yang melanggar
+     */
+    public function post(array $in): array
+    {
+        $jenis = $in['jenis'];
+        $metode = $in['metode_bayar'];
+
+        if (! in_array($jenis, JournalRules::JENIS, true)) {
+            throw new InvalidArgumentException("Jenis transaksi '{$jenis}' tidak dikenal.");
+        }
+        if (! in_array($metode, JournalRules::METODE, true)) {
+            throw new InvalidArgumentException("Metode bayar '{$metode}' tidak dikenal.");
+        }
+
+        $isPelunasan = str_starts_with($jenis, 'pelunasan_');
+        if ($isPelunasan && $metode === 'kredit') {
+            throw new InvalidArgumentException('Pelunasan tidak boleh memakai metode_bayar "kredit".');
+        }
+
+        $subtotal = BigDecimal::of((string) $in['subtotal'])->toScale(2, RoundingMode::HalfUp);
+        if (! $subtotal->isPositive()) {
+            throw new InvalidArgumentException('Subtotal harus lebih besar dari 0.');
+        }
+
+        $hpp = null;
+        if (isset($in['hpp']) && $in['hpp'] !== '') {
+            if (! in_array($jenis, ['penjualan', 'retur_jual'], true)) {
+                throw new InvalidArgumentException('hpp hanya berlaku untuk penjualan/retur_jual.');
+            }
+            $hpp = BigDecimal::of((string) $in['hpp'])->toScale(2, RoundingMode::HalfUp);
+            if (! $hpp->isPositive()) {
+                $hpp = null;
+            }
+        }
+
+        // Pajak: pelunasan tidak menimbulkan PPN baru (PPN sudah diakui pada transaksi asal).
+        $kenaPpn = ! $isPelunasan && ($in['kena_ppn'] ?? true);
+        $tarif = BigDecimal::zero()->toScale(2);
+        $dpp = BigDecimal::zero()->toScale(2);
+        $ppn = BigDecimal::zero()->toScale(2);
+        if ($kenaPpn) {
+            ['dpp' => $dpp, 'tarif' => $tarif, 'ppn' => $ppn] = $this->ppnCalculator->hitung($subtotal);
+        }
+        $total = $subtotal->plus($ppn);
+
+        // Jurnal + invarian double-entry.
+        $lines = JournalRules::build($jenis, $metode, $subtotal, $ppn, $total, $hpp);
+        $this->assertBalanced($lines);
+        $this->assertAccountsExist($lines);
+
+        $tanggal = CarbonImmutable::parse($in['tanggal'], 'UTC')->startOfDay();
+        $trxId = TenantValue::uuid();
+        $nomorJurnal = TenantValue::uuid();
+        $now = now();
+        $sumber = JournalRules::sumber($jenis);
+
+        $conn = DB::connection('tenant');
+
+        $persist = function () use (
+            $conn,
+            $in,
+            $jenis,
+            $metode,
+            $subtotal,
+            $ppn,
+            $total,
+            $hpp,
+            $dpp,
+            $tarif,
+            $lines,
+            $tanggal,
+            $trxId,
+            $nomorJurnal,
+            $now,
+            $sumber,
+        ): void {
+            $conn->table('transaksi')->insert([
+                'id' => $trxId,
+                'tanggal' => TenantValue::date($tanggal),
+                'jenis' => $jenis,
+                'metode_bayar' => $metode,
+                'subtotal' => TenantValue::money($subtotal),
+                'ppn' => TenantValue::money($ppn),
+                'total' => TenantValue::money($total),
+                'hpp' => $hpp ? TenantValue::money($hpp) : null,
+                'pihak' => $in['pihak'] ?? null,
+                'keterangan' => $in['keterangan'] ?? null,
+                'status' => 'posted',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+
+            $conn->table('jurnal')->insert(array_map(fn(array $l) => [
+                'id' => TenantValue::uuid(),
+                'nomor_jurnal' => $nomorJurnal,
+                'tanggal' => TenantValue::date($tanggal),
+                'kode_akun' => $l['kode_akun'],
+                'debit' => TenantValue::money($l['debit']),
+                'kredit' => TenantValue::money($l['kredit']),
+                'keterangan' => $l['keterangan'],
+                'sumber_transaksi' => $sumber,
+                'referensi_id' => $trxId,
+                'status' => 'posted',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $lines));
+
+            if (! $ppn->isZero()) {
+                $retur = in_array($jenis, ['retur_beli', 'retur_jual'], true);
+                $arah = in_array($jenis, ['pembelian', 'retur_beli'], true) ? 'masukan' : 'keluaran';
+
+                $conn->table('pajak_transaksi')->insert([
+                    'id' => TenantValue::uuid(),
+                    'jenis_pajak' => 'PPN',
+                    'arah' => $arah,
+                    'transaksi_id' => $trxId,
+                    'dasar_pengenaan' => TenantValue::money($retur ? $dpp->negated() : $dpp),
+                    'tarif_persen' => TenantValue::decimal($tarif, 2),
+                    'nilai_pajak' => TenantValue::money($retur ? $ppn->negated() : $ppn),
+                    'periode_pajak' => $tanggal->format('Y-m'),
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+            }
+        };
+
+        // Atomik: ketiga tulisan berhasil semua atau tidak sama sekali.
+        // MongoDB mensyaratkan replica set (lihat README-FASE-1.md).
+        config('accounting.atomic_writes') ? $conn->transaction($persist) : $persist();
+
+        return [
+            'transaksi_id' => $trxId,
+            'nomor_jurnal' => $nomorJurnal,
+            'jenis' => $jenis,
+            'metode_bayar' => $metode,
+            'tanggal' => $tanggal->format('Y-m-d'),
+            'subtotal' => (string) $subtotal,
+            'ppn' => (string) $ppn,
+            'total' => (string) $total,
+            'jurnal' => array_map(fn(array $l) => [
+                'kode_akun' => $l['kode_akun'],
+                'debit' => (string) $l['debit']->toScale(2),
+                'kredit' => (string) $l['kredit']->toScale(2),
+                'keterangan' => $l['keterangan'],
+            ], $lines),
+        ];
+    }
+
+    /** @param list<array{debit: BigDecimal, kredit: BigDecimal}> $lines */
+    private function assertBalanced(array $lines): void
+    {
+        $debit = BigDecimal::zero();
+        $kredit = BigDecimal::zero();
+        foreach ($lines as $l) {
+            $debit = $debit->plus($l['debit']);
+            $kredit = $kredit->plus($l['kredit']);
+        }
+
+        if ($lines === [] || ! $debit->isEqualTo($kredit)) {
+            throw new DomainException("Jurnal tidak seimbang (debit {$debit} != kredit {$kredit}); transaksi dibatalkan.");
+        }
+    }
+
+    /** @param list<array{kode_akun: string}> $lines */
+    private function assertAccountsExist(array $lines): void
+    {
+        $dipakai = array_values(array_unique(array_column($lines, 'kode_akun')));
+
+        $ada = DB::connection('tenant')->table('akun')
+            ->whereIn('kode_akun', $dipakai)
+            ->pluck('kode_akun')
+            ->all();
+
+        $hilang = array_diff($dipakai, $ada);
+        if ($hilang !== []) {
+            throw new DomainException(
+                'Akun belum tersedia di COA toko ini: ' . implode(', ', $hilang)
+                    . '. Pastikan sudah di-provision atau sesuaikan config/accounting.php (coa).'
+            );
+        }
+    }
+}
+</file>
+
+<file path="app/Services/Accounting/PpnCalculator.php">
+<?php
+
+namespace App\Services\Accounting;
+
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
+
+/**
+ * Perhitungan PPN murni (tanpa akses database) supaya hasilnya identik di
+ * semua engine dan mudah diuji. Semua angka memakai BigDecimal (bukan float).
+ *
+ *   DPP  = harga jual x (numerator / denominator)      [DPP nilai lain]
+ *   PPN  = tarif% x DPP
+ *
+ * PPN dihitung langsung dari harga jual (tidak dari DPP yang sudah dibulatkan)
+ * lalu dibulatkan SATU kali (half-up, 2 desimal), supaya tidak ada galat
+ * pembulatan ganda. DPP yang dicatat dibulatkan terpisah hanya untuk keperluan
+ * penelusuran (pajak_transaksi.dasar_pengenaan).
+ */
+class PpnCalculator
+{
+    public function __construct(
+        private readonly BigDecimal $tarif,
+        private readonly int $numerator,
+        private readonly int $denominator,
+    ) {
+        if ($numerator < 1 || $denominator < 1) {
+            throw new \InvalidArgumentException('Numerator/denominator DPP harus bilangan bulat positif.');
+        }
+    }
+
+    public static function fromConfig(): self
+    {
+        return new self(
+            BigDecimal::of((string) config('accounting.ppn.tarif')),
+            (int) config('accounting.ppn.dpp_numerator'),
+            (int) config('accounting.ppn.dpp_denominator'),
+        );
+    }
+
+    /**
+     * @return array{dpp: BigDecimal, tarif: BigDecimal, ppn: BigDecimal}
+     */
+    public function hitung(BigDecimal $hargaJual): array
+    {
+        $dpp = $hargaJual
+            ->multipliedBy($this->numerator)
+            ->dividedBy($this->denominator, 2, RoundingMode::HalfUp);
+
+        $ppn = $hargaJual
+            ->multipliedBy($this->numerator)
+            ->multipliedBy($this->tarif)
+            ->dividedBy($this->denominator * 100, 2, RoundingMode::HalfUp);
+
+        return [
+            'dpp' => $dpp,
+            'tarif' => $this->tarif->toScale(2, RoundingMode::HalfUp),
+            'ppn' => $ppn,
+        ];
+    }
+}
+</file>
+
+<file path="app/Support/TenantValue.php">
+<?php
+
+namespace App\Support;
+
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
+use Carbon\CarbonImmutable;
+use DateTimeInterface;
+use Illuminate\Support\Str;
+use MongoDB\BSON\Decimal128;
+use MongoDB\BSON\UTCDateTime;
+
+/**
+ * Lapisan nilai engine-agnostik untuk koneksi 'tenant'.
+ *
+ * TULIS  : uang -> Decimal128 (MongoDB) / string "123.45" (SQL); tanggal -> Carbon (diubah
+ *          paket menjadi UTCDateTime) / string Y-m-d (SQL).
+ * BACA   : kembalikan ke representasi kanonik yang SAMA di ketiga engine
+ *          (uang = string 2 desimal, tanggal = 'Y-m-d', timestamp = 'Y-m-d H:i:s' UTC).
+ *
+ * Tanpa lapisan ini, string uang akan ditolak validator MongoDB (bukan decimal) dan
+ * float akan merusak presisi — ini titik utama "kesetaraan representasi" antar engine.
+ */
+class TenantValue
+{
+    public static function isMongo(): bool
+    {
+        return config('database.connections.tenant.driver') === 'mongodb';
+    }
+
+    public static function uuid(): string
+    {
+        return (string) Str::orderedUuid();
+    }
+
+    /** Desimal presisi tetap untuk disimpan. */
+    public static function decimal(BigDecimal|string|int $value, int $scale = 2): Decimal128|string
+    {
+        $s = (string) BigDecimal::of($value)->toScale($scale, RoundingMode::HalfUp);
+
+        return self::isMongo() ? new Decimal128($s) : $s;
+    }
+
+    public static function money(BigDecimal|string|int $value): Decimal128|string
+    {
+        return self::decimal($value, 2);
+    }
+
+    /** Tanggal (tanpa jam) untuk disimpan; selalu UTC supaya konsisten antar engine. */
+    public static function date(string|DateTimeInterface $value): CarbonImmutable|string
+    {
+        $d = CarbonImmutable::parse($value, 'UTC')->startOfDay();
+
+        return self::isMongo() ? $d : $d->format('Y-m-d');
+    }
+
+    /* ----------------------------- pembacaan ----------------------------- */
+
+    public static function toMoney(mixed $value): string
+    {
+        return (string) BigDecimal::of((string) $value)->toScale(2, RoundingMode::HalfUp);
+    }
+
+    public static function toDate(mixed $value): string
+    {
+        if ($value instanceof UTCDateTime) {
+            $value = $value->toDateTime();
+        }
+        if ($value instanceof DateTimeInterface) {
+            return CarbonImmutable::instance($value)->utc()->format('Y-m-d');
+        }
+
+        return substr((string) $value, 0, 10);
+    }
+
+    public static function toTimestamp(mixed $value): string
+    {
+        if ($value instanceof UTCDateTime) {
+            $value = $value->toDateTime();
+        }
+        if ($value instanceof DateTimeInterface) {
+            return CarbonImmutable::instance($value)->utc()->format('Y-m-d H:i:s');
+        }
+
+        return (string) $value;
+    }
+
+    /**
+     * Baris hasil query (stdClass dari SQL / array dari MongoDB) -> array kanonik.
+     *
+     * @param  list<string>  $money  nama kolom bertipe uang/desimal
+     * @param  list<string>  $dates  nama kolom bertipe tanggal
+     */
+    public static function normalize(object|array $row, array $money = [], array $dates = []): array
+    {
+        $r = (array) $row;
+        unset($r['_id']); // paket sudah memetakan _id -> id saat baca; sisa _id dibuang
+
+        foreach ($money as $f) {
+            if (array_key_exists($f, $r) && $r[$f] !== null) {
+                $r[$f] = self::toMoney($r[$f]);
+            }
+        }
+        foreach ($dates as $f) {
+            if (array_key_exists($f, $r) && $r[$f] !== null) {
+                $r[$f] = self::toDate($r[$f]);
+            }
+        }
+        foreach (['created_at', 'updated_at'] as $f) {
+            if (isset($r[$f])) {
+                $r[$f] = self::toTimestamp($r[$f]);
+            }
+        }
+
+        return $r;
+    }
+}
+</file>
+
+<file path="config/accounting.php">
+<?php
+
+return [
+
+    /*
+    |--------------------------------------------------------------------------
+    | Atomic writes
+    |--------------------------------------------------------------------------
+    | true  : transaksi + jurnal + pajak ditulis dalam 1 database transaction
+    |         (MongoDB: wajib replica set, lihat README-FASE-1.md).
+    | false : ditulis berurutan tanpa transaksi — HANYA untuk dev/eksperimen
+    |         pembanding. Kalau gagal di tengah jalan data bisa setengah tersimpan.
+    */
+    'atomic_writes' => (bool) env('ACCOUNTING_ATOMIC_WRITES', true),
+
+    /*
+    |--------------------------------------------------------------------------
+    | PPN
+    |--------------------------------------------------------------------------
+    | Tarif nominal 12% dengan DPP nilai lain 11/12 dari harga jual untuk BKP/JKP
+    | non-mewah (PMK 131/2024) => tarif efektif 11%. Nilai di bawah SENGAJA
+    | dijadikan konfigurasi, bukan hardcode, karena aturan pajak bisa berubah.
+    | Validasi ulang ke sumber resmi (DJP/Kemenkeu) pada periode penelitian.
+    |
+    | Untuk BKP mewah: set numerator = denominator = 1 (DPP = harga jual).
+    */
+    'ppn' => [
+        'tarif' => env('ACCOUNTING_PPN_TARIF', '12.00'),
+        'dpp_numerator' => (int) env('ACCOUNTING_PPN_DPP_NUM', 11),
+        'dpp_denominator' => (int) env('ACCOUNTING_PPN_DPP_DEN', 12),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Pemetaan peran akun -> kode_akun (harus ada di COA tiap toko)
+    |--------------------------------------------------------------------------
+    | Default mengikuti chart of accounts yang ditanam ProvisionTenant.
+    */
+    'coa' => [
+        'kas' => '1.1.01',
+        'bank' => '1.1.02',
+        'persediaan' => '1.1.03',
+        'piutang' => '1.1.04',
+        'hutang' => '2.1.01',
+        'ppn_keluaran' => '2.1.02',
+        'ppn_masukan' => '2.1.03',
+        'penjualan' => '4.1.01',
+        'hpp' => '5.1.01',
+    ],
+
+];
+</file>
+
+<file path="config/sanctum.php">
+<?php
+
+use Illuminate\Cookie\Middleware\EncryptCookies;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+use Laravel\Sanctum\Http\Middleware\AuthenticateSession;
+use Laravel\Sanctum\Sanctum;
+
+return [
+
+    /*
+    |--------------------------------------------------------------------------
+    | Stateful Domains
+    |--------------------------------------------------------------------------
+    |
+    | Requests from the following domains / hosts will receive stateful API
+    | authentication cookies. Typically, these should include your local
+    | and production domains which access your API via a frontend SPA.
+    |
+    */
+
+    'stateful' => explode(',', env('SANCTUM_STATEFUL_DOMAINS', sprintf(
+        '%s%s',
+        'localhost,localhost:3000,127.0.0.1,127.0.0.1:8000,::1',
+        Sanctum::currentApplicationUrlWithPort(),
+        // Sanctum::currentRequestHost(),
+    ))),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Sanctum Guards
+    |--------------------------------------------------------------------------
+    |
+    | This array contains the authentication guards that will be checked when
+    | Sanctum is trying to authenticate a request. If none of these guards
+    | are able to authenticate the request, Sanctum will use the bearer
+    | token that's present on an incoming request for authentication.
+    |
+    */
+
+    'guard' => ['web'],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Expiration Minutes
+    |--------------------------------------------------------------------------
+    |
+    | This value controls the number of minutes until an issued token will be
+    | considered expired. This will override any values set in the token's
+    | "expires_at" attribute, but first-party sessions are not affected.
+    |
+    */
+
+    'expiration' => null,
+
+    /*
+    |--------------------------------------------------------------------------
+    | Token Prefix
+    |--------------------------------------------------------------------------
+    |
+    | Sanctum can prefix new tokens in order to take advantage of numerous
+    | security scanning initiatives maintained by open source platforms
+    | that notify developers if they commit tokens into repositories.
+    |
+    | See: https://docs.github.com/en/code-security/secret-scanning/about-secret-scanning
+    |
+    */
+
+    'token_prefix' => env('SANCTUM_TOKEN_PREFIX', ''),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Sanctum Middleware
+    |--------------------------------------------------------------------------
+    |
+    | When authenticating your first-party SPA with Sanctum you may need to
+    | customize some of the middleware Sanctum uses while processing the
+    | request. You may change the middleware listed below as required.
+    |
+    */
+
+    'middleware' => [
+        'authenticate_session' => AuthenticateSession::class,
+        'encrypt_cookies' => EncryptCookies::class,
+        'validate_csrf_token' => ValidateCsrfToken::class,
+    ],
+
+];
+</file>
+
+<file path="database/migrations/2026_12_12_125254_create_personal_access_tokens_table.php">
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('personal_access_tokens', function (Blueprint $table) {
+            $table->id();
+            $table->morphs('tokenable');
+            $table->text('name');
+            $table->string('token', 64)->unique();
+            $table->text('abilities')->nullable();
+            $table->timestamp('last_used_at')->nullable();
+            $table->timestamp('expires_at')->nullable()->index();
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('personal_access_tokens');
+    }
+};
+</file>
+
+<file path="database/schema/canonical/transaksi.json">
+{
+    "entity": "transaksi",
+    "location": "tenant",
+    "description": "Header transaksi operasional (pembelian, penjualan, retur, pelunasan) sebagai sumber jurnal dan pajak",
+    "fields": {
+        "id": { "type": "uuid", "primary_key": true },
+        "tanggal": { "type": "date" },
+        "jenis": {
+            "type": "enum",
+            "values": [
+                "pembelian",
+                "penjualan",
+                "retur_beli",
+                "retur_jual",
+                "pelunasan_beli",
+                "pelunasan_jual"
+            ]
+        },
+        "metode_bayar": {
+            "type": "enum",
+            "values": ["cash", "transfer", "kredit"]
+        },
+        "subtotal": { "type": "decimal", "precision": 18, "scale": 2 },
+        "ppn": { "type": "decimal", "precision": 18, "scale": 2 },
+        "total": { "type": "decimal", "precision": 18, "scale": 2 },
+        "hpp": {
+            "type": "decimal",
+            "precision": 18,
+            "scale": 2,
+            "nullable": true
+        },
+        "pihak": { "type": "string", "length": 100, "nullable": true },
+        "keterangan": { "type": "string", "length": 255, "nullable": true },
+        "status": { "type": "enum", "values": ["posted", "reversed"] }
+    }
+}
+</file>
+
+<file path="routes/api.php">
+<?php
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/user', function (Request $request) {
+    return $request->user();
+})->middleware('auth:sanctum');
+</file>
 
 <file path="app/Console/Commands/ProvisionTenant.php">
 <?php
@@ -668,15 +1656,15 @@ class ResolveTenant
 
 namespace App\Models;
 
-// use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
+use Laravel\Sanctum\HasApiTokens;
 
 class User extends Authenticatable
 {
     /** @use HasFactory<\Database\Factories\UserFactory> */
-    use HasFactory, Notifiable;
+    use HasApiTokens, HasFactory, Notifiable;
 
     /**
      * The attributes that are mass assignable.
@@ -737,145 +1725,6 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         //
-    }
-}
-</file>
-
-<file path="app/Services/SchemaCompiler.php">
-<?php
-
-namespace App\Services;
-
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
-use MongoDB\Laravel\Schema\Blueprint as MongoBlueprint;
-use MongoDB\Laravel\Schema\Builder as MongoSchemaBuilder;
-
-/**
- * Menerjemahkan 1 skema kanonik (database/schema/canonical/*.json) menjadi:
- * - CREATE TABLE nyata di MySQL/PostgreSQL (compileSql), atau
- * - createCollection + $jsonSchema validator di MongoDB (compileMongo)
- * Keduanya dijalankan pada koneksi 'tenant' yang sudah di-bind sebelumnya
- * (lihat ResolveTenant::bindTenantConnection / ProvisionTenant::bindTenantConnection).
- */
-class SchemaCompiler
-{
-    public function compileSql(string $entity, array $schema): void
-    {
-        if (Schema::connection('tenant')->hasTable($entity)) {
-            return;
-        }
-
-        Schema::connection('tenant')->create($entity, function (Blueprint $table) use ($schema) {
-            foreach ($schema['fields'] as $name => $def) {
-                $this->applySqlColumn($table, $name, $def);
-            }
-            $table->timestamps();
-        });
-    }
-
-    protected function applySqlColumn(Blueprint $table, string $name, array $def): void
-    {
-        $column = match ($def['type']) {
-            'uuid' => $table->uuid($name),
-            'string' => $table->string($name, $def['length'] ?? 255),
-            'text' => $table->text($name),
-            'integer' => $table->integer($name),
-            'decimal' => $table->decimal($name, $def['precision'] ?? 18, $def['scale'] ?? 2),
-            'boolean' => $table->boolean($name),
-            'date' => $table->date($name),
-            'datetime' => $table->dateTime($name),
-            'enum' => $table->enum($name, $def['values'] ?? []),
-            default => $table->string($name),
-        };
-
-        if (! empty($def['nullable'])) {
-            $column->nullable();
-        }
-
-        // Catatan: primary_key majemuk (composite) belum ditangani di sini,
-        // untuk kasus akun.kode_akun ini cukup karena primary key tunggal.
-        if (! empty($def['primary_key'])) {
-            $table->primary($name);
-        }
-    }
-
-    public function compileMongo(string $entity, array $schema): void
-    {
-        if (Schema::connection('tenant')->hasCollection($entity)) {
-            return;
-        }
-
-        $properties = [];
-        $required = [];
-
-        foreach ($schema['fields'] as $name => $def) {
-            $properties[$name] = $this->mongoBsonType($def);
-
-            // Primary key TETAP wajib diisi (bukan dikecualikan) —
-            // yang boleh dikecualikan dari required hanya field yang
-            // memang nullable menurut skema kanonik.
-            if (empty($def['nullable'])) {
-                $required[] = $name;
-            }
-        }
-
-        Schema::connection('tenant')->create($entity, function (MongoBlueprint $collection) use ($schema) {
-            foreach ($schema['fields'] as $name => $def) {
-                if (! empty($def['primary_key'])) {
-                    $collection->unique($name);
-                }
-            }
-        }, options: [
-            'validator' => [
-                '$jsonSchema' => [
-                    'bsonType' => 'object',
-                    'required' => $required,
-                    'properties' => $properties,
-                ],
-            ],
-            // 'moderate': dokumen lama (sebelum validator dipasang) tidak divalidasi ulang saat diupdate.
-            // Cocok selama skema kanonik masih berkembang di tahap riset ini.
-            'validationLevel' => 'moderate',
-            'validationAction' => 'error',
-        ]);
-    }
-
-    /**
-     * Field yang nullable diberi bsonType tambahan 'null', karena MongoDB
-     * menganggap nilai null sebagai tipe BSON tersendiri — bukan otomatis
-     * cocok dengan bsonType 'string'/'int'/dst. Tanpa ini, insert dengan
-     * nilai null pada field nullable (mis. kode_induk pada akun induk teratas)
-     * akan DITOLAK validator meski field-nya memang boleh kosong.
-     */
-    protected function mongoBsonType(array $def): array
-    {
-        $base = match ($def['type']) {
-            'uuid', 'string', 'enum' => 'string',
-            'decimal' => ['double', 'decimal', 'int', 'long'],
-            'date', 'datetime' => 'date',
-            'boolean' => 'bool',
-            'integer' => 'int',
-            default => 'string',
-        };
-
-        $types = is_array($base) ? $base : [$base];
-        if (! empty($def['nullable'])) {
-            $types[] = 'null';
-        }
-
-        $result = ['bsonType' => count($types) === 1 ? $types[0] : $types];
-
-        // Tambahan: field enum harus membawa daftar nilai yang diizinkan
-        if ($def['type'] === 'enum' && isset($def['values'])) {
-            $values = $def['values'];
-            if (! empty($def['nullable'])) {
-                $values[] = null;
-            }
-            $result['enum'] = $values;
-        }
-
-        return $result;
     }
 }
 </file>
@@ -1156,82 +2005,6 @@ class js extends Component
     public function render(): View|Closure|string
     {
         return view('components.admin.include.js');
-    }
-}
-</file>
-
-<file path="app/View/Components/admin/layout/app.php">
-<?php
-
-namespace App\View\Components\admin\layout;
-
-use App\Support\Admin\AdminMenu;
-use Closure;
-use Illuminate\Contracts\View\View;
-use Illuminate\View\Component;
-use Illuminate\Support\Facades\Route;
-
-class app extends Component
-{
-    public string $title;
-    public array $globalMenu;
-    public array $storeMenu;
-    public array $activeStores;
-    public array $selectedStore;
-
-    public function __construct(string $title = 'Dashboard')
-    {
-        $this->title = $title;
-
-        $this->globalMenu = AdminMenu::global();
-
-        $this->storeMenu = AdminMenu::store();
-
-        $this->activeStores = [
-            [
-                'id' => 's1',
-                'toko' => 'Apotek Family Farma',
-                'db' => 'MongoDB',
-            ],
-
-            [
-                'id' => 's2',
-                'toko' => 'Apotek Sehat Bersama',
-                'db' => 'MySQL',
-            ],
-
-            [
-                'id' => 's3',
-                'toko' => 'Apotek Mitra Sehat',
-                'db' => 'PostgreSQL',
-            ],
-        ];
-
-        $selectedStoreId = request('store');
-
-        $this->selectedStore = collect($this->activeStores)
-            ->firstWhere('id', $selectedStoreId)
-            ?? $this->activeStores[0];
-    }
-
-    public function groupIsActive(array $items): bool
-    {
-        foreach ($items as $item) {
-
-            if (
-                Route::has($item['route']) &&
-                request()->routeIs($item['route'])
-            ) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    public function render(): View|Closure|string
-    {
-        return view('components.admin.layout.app');
     }
 }
 </file>
@@ -3406,9 +4179,10 @@ return new class extends Migration
 {
     "entity": "jurnal",
     "location": "tenant",
-    "description": "Entri jurnal double-entry per toko",
+    "description": "Entri jurnal double-entry per toko (1 baris per sisi debit/kredit; baris dengan nomor_jurnal sama harus seimbang)",
     "fields": {
         "id": { "type": "uuid", "primary_key": true },
+        "nomor_jurnal": { "type": "uuid" },
         "tanggal": { "type": "date" },
         "kode_akun": { "type": "string", "ref": "akun.kode_akun" },
         "debit": { "type": "decimal", "precision": 18, "scale": 2 },
@@ -3420,11 +4194,13 @@ return new class extends Migration
                 "pembelian",
                 "penjualan",
                 "retur",
+                "pelunasan",
                 "manual",
                 "tutup_buku"
             ]
         },
-        "referensi_id": { "type": "uuid", "nullable": true }
+        "referensi_id": { "type": "uuid", "nullable": true },
+        "status": { "type": "enum", "values": ["posted", "reversed"] }
     }
 }
 </file>
@@ -3433,12 +4209,17 @@ return new class extends Migration
 {
     "entity": "pajak_transaksi",
     "location": "tenant",
-    "description": "Detail perhitungan pajak per transaksi penjualan/pengadaan",
+    "description": "Detail perhitungan pajak per transaksi penjualan/pengadaan. Retur dicatat bertanda negatif (dasar_pengenaan & nilai_pajak) sehingga SUM langsung menghasilkan nilai netto.",
     "fields": {
         "id": { "type": "uuid", "primary_key": true },
         "jenis_pajak": {
             "type": "enum",
             "values": ["PPN", "PPh21", "PPh23", "PPh_final"]
+        },
+        "arah": {
+            "type": "enum",
+            "values": ["masukan", "keluaran"],
+            "nullable": true
         },
         "transaksi_id": { "type": "uuid" },
         "dasar_pengenaan": { "type": "decimal", "precision": 18, "scale": 2 },
@@ -6812,6 +7593,7 @@ exit($status);
     "require": {
         "php": "^8.2",
         "laravel/framework": "^12.0",
+        "laravel/sanctum": "^4.0",
         "laravel/tinker": "^2.10.1",
         "mongodb/laravel-mongodb": "^5.9"
     },
@@ -6950,37 +7732,6 @@ export default defineConfig({
 });
 </file>
 
-<file path="app/Http/Controllers/Admin/Concern/RendersAdminPage.php">
-<?php
-
-namespace App\Http\Controllers\Admin\Concern;
-
-use Illuminate\Http\Request;
-use Illuminate\Http\Response;
-
-trait RendersAdminPage
-{
-    protected function render(Request $request, string $view, array $data = []): Response
-    {
-        $title = $data['title'] ?? 'Dashboard';
-
-        if ($request->hasHeader('X-Partial')) {
-            $content = view($view, $data)->render();
-            return response($content)
-                ->header('Vary', 'X-Partial')
-                ->header('X-Page-Title', $title);
-        }
-
-        // Pakai component class secara langsung
-        return response()
-            ->view('components.admin.layout.app', array_merge($data, [
-                'title' => $title,
-                // Slot diisi lewat view yang di-extend / @slot, atau render partial dulu
-            ]));
-    }
-}
-</file>
-
 <file path="app/Http/Controllers/Admin/Toko/StoreApprovalController.php">
 <?php
 
@@ -7080,11 +7831,30 @@ class RoleGate
 namespace App\Models\Central;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
+/**
+ * API key per toko. Yang disimpan hanya hash SHA-256 (key_hash), tidak pernah plaintext.
+ */
 class ApiKeys extends Model
 {
     protected $connection = 'central';
+
     protected $table = 'api_keys';
+
+    protected $fillable = ['toko_id', 'key_hash', 'revoked_at'];
+
+    protected $hidden = ['key_hash'];
+
+    protected function casts(): array
+    {
+        return ['revoked_at' => 'datetime'];
+    }
+
+    public function toko(): BelongsTo
+    {
+        return $this->belongsTo(Toko::class, 'toko_id');
+    }
 }
 </file>
 
@@ -7093,13 +7863,186 @@ class ApiKeys extends Model
 
 namespace App\Models\Central;
 
+use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
+/**
+ * Registry master toko/apotek (database central, PostgreSQL).
+ * HasUuids: UUID di-generate otomatis saat create() — tidak perlu Str::uuid() manual lagi.
+ */
 class Toko extends Model
 {
+    use HasUuids;
+
     protected $connection = 'central';
+
     protected $table = 'tokos';
-    protected $fillable = ['nama_toko', 'engine_db', 'nama_database', 'host', 'port', 'status'];
+
+    protected $fillable = [
+        'nama_toko',
+        'engine_db',
+        'nama_database',
+        'host',
+        'port',
+        'status',
+    ];
+
+    public function apiKeys(): HasMany
+    {
+        return $this->hasMany(ApiKeys::class, 'toko_id');
+    }
+}
+</file>
+
+<file path="app/Services/SchemaCompiler.php">
+<?php
+
+namespace App\Services;
+
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use MongoDB\Laravel\Schema\Blueprint as MongoBlueprint;
+use MongoDB\Laravel\Schema\Builder as MongoSchemaBuilder;
+
+/**
+ * Menerjemahkan 1 skema kanonik (database/schema/canonical/*.json) menjadi:
+ * - CREATE TABLE nyata di MySQL/PostgreSQL (compileSql), atau
+ * - createCollection + $jsonSchema validator di MongoDB (compileMongo)
+ * Keduanya dijalankan pada koneksi 'tenant' yang sudah di-bind sebelumnya.
+ *
+ * ATURAN PEMETAAN FISIK (canonical -> engine) — bahan bab desain tesis:
+ *  1. uuid/string/enum  -> varchar/enum (SQL)      | bsonType string (+ daftar enum)
+ *  2. decimal           -> DECIMAL(p,s) (SQL)      | bsonType decimal (Decimal128) SAJA,
+ *                          tidak boleh double/int agar uang tidak pernah float
+ *  3. date/datetime     -> DATE/DATETIME (SQL)     | bsonType date
+ *  4. nullable          -> NULL (SQL)              | bsonType + 'null' (dan 'null' di enum)
+ *  5. primary key 'id'  -> kolom id (SQL)          | field _id (MongoDB). Paket
+ *                          laravel-mongodb 5.x otomatis mengubah key root 'id' menjadi
+ *                          '_id' saat insert dan membaliknya saat baca, jadi validator
+ *                          harus mendeklarasikan _id (bukan id).
+ *  6. primary key lain  -> PRIMARY KEY (SQL)       | field biasa + unique index
+ */
+class SchemaCompiler
+{
+    public function compileSql(string $entity, array $schema): void
+    {
+        if (Schema::connection('tenant')->hasTable($entity)) {
+            return;
+        }
+
+        Schema::connection('tenant')->create($entity, function (Blueprint $table) use ($schema) {
+            foreach ($schema['fields'] as $name => $def) {
+                $this->applySqlColumn($table, $name, $def);
+            }
+            $table->timestamps();
+        });
+    }
+
+    protected function applySqlColumn(Blueprint $table, string $name, array $def): void
+    {
+        $column = match ($def['type']) {
+            'uuid' => $table->uuid($name),
+            'string' => $table->string($name, $def['length'] ?? 255),
+            'text' => $table->text($name),
+            'integer' => $table->integer($name),
+            'decimal' => $table->decimal($name, $def['precision'] ?? 18, $def['scale'] ?? 2),
+            'boolean' => $table->boolean($name),
+            'date' => $table->date($name),
+            'datetime' => $table->dateTime($name),
+            'enum' => $table->enum($name, $def['values'] ?? []),
+            default => $table->string($name),
+        };
+
+        if (! empty($def['nullable'])) {
+            $column->nullable();
+        }
+
+        // Catatan: primary_key majemuk (composite) belum ditangani di sini.
+        if (! empty($def['primary_key'])) {
+            $table->primary($name);
+        }
+    }
+
+    public function compileMongo(string $entity, array $schema): void
+    {
+        /** @var MongoSchemaBuilder $mongoSchema */
+        $mongoSchema = Schema::connection('tenant');
+
+        if ($mongoSchema->hasCollection($entity)) {
+            return;
+        }
+
+        $properties = [];
+        $required = [];
+
+        foreach ($schema['fields'] as $name => $def) {
+            $physical = $this->mongoFieldName($name, $def);
+
+            $properties[$physical] = $this->mongoBsonType($def);
+
+            // Primary key TETAP wajib; hanya field nullable yang boleh tidak ada.
+            if (empty($def['nullable'])) {
+                $required[] = $physical;
+            }
+        }
+
+        $mongoSchema->create($entity, function (MongoBlueprint $collection) use ($schema) {
+            foreach ($schema['fields'] as $name => $def) {
+                // _id sudah otomatis unik; primary key lain butuh unique index.
+                if (! empty($def['primary_key']) && $this->mongoFieldName($name, $def) !== '_id') {
+                    $collection->unique($name);
+                }
+            }
+        }, [
+            'validator' => [
+                '$jsonSchema' => [
+                    'bsonType' => 'object',
+                    'required' => $required,
+                    'properties' => $properties,
+                ],
+            ],
+            // 'moderate': dokumen lama (sebelum validator dipasang) tidak divalidasi ulang saat diupdate.
+            'validationLevel' => 'moderate',
+            'validationAction' => 'error',
+        ]);
+    }
+
+    /** Nama field fisik di MongoDB: primary key bernama 'id' dipetakan ke '_id'. */
+    protected function mongoFieldName(string $name, array $def): string
+    {
+        return ($name === 'id' && ! empty($def['primary_key'])) ? '_id' : $name;
+    }
+
+    /**
+     * Field nullable diberi bsonType tambahan 'null' (MongoDB menganggap null tipe
+     * tersendiri). Field enum membawa daftar nilai yang diizinkan (+ null bila
+     * nullable) supaya nilai di luar enum DITOLAK seperti di SQL.
+     */
+    protected function mongoBsonType(array $def): array
+    {
+        $base = match ($def['type']) {
+            'uuid', 'string', 'enum' => 'string',
+            'decimal' => 'decimal', // Decimal128 saja — uang tidak boleh double/int
+            'date', 'datetime' => 'date',
+            'boolean' => 'bool',
+            'integer' => 'int',
+            default => 'string',
+        };
+
+        $nullable = ! empty($def['nullable']);
+        $result = ['bsonType' => $nullable ? [$base, 'null'] : $base];
+
+        if ($def['type'] === 'enum' && isset($def['values'])) {
+            $values = $def['values'];
+            if ($nullable) {
+                $values[] = null;
+            }
+            $result['enum'] = $values;
+        }
+
+        return $result;
+    }
 }
 </file>
 
@@ -7533,45 +8476,68 @@ class AdminMenu
 }
 </file>
 
-<file path="app/View/Components/user/layout/app.php">
+<file path="app/View/Components/admin/layout/app.php">
 <?php
 
-namespace App\View\Components\user\layout;
+namespace App\View\Components\admin\layout;
 
-use App\Support\User\UserMenu;
+use App\Support\Admin\AdminMenu;
 use Closure;
 use Illuminate\Contracts\View\View;
-use Illuminate\Support\Facades\Route;
 use Illuminate\View\Component;
+use Illuminate\Support\Facades\Route;
 
 class app extends Component
 {
     public string $title;
-    public array $menu;
-    public array $storeMeta;
-    public string $greeting;
+    public array $globalMenu;
+    public array $storeMenu;
+    public array $activeStores;
+    public array $selectedStore;
 
     public function __construct(string $title = 'Dashboard')
     {
         $this->title = $title;
 
-        $roles = session('user.roles', ['gudang', 'pengadaan', 'penjualan', 'keuangan']);
+        $this->globalMenu = AdminMenu::global();
 
-        $this->menu = UserMenu::forRoles($roles);
+        $this->storeMenu = AdminMenu::store();
 
-        $this->storeMeta = [
-            'nama'  => session('user.store_name', 'Toko Anda'),
-            'kota'  => session('user.store_city', '-'),
-            'owner' => session('user.owner_name', 'Pemilik Toko'),
+        $this->activeStores = [
+            [
+                'id' => 's1',
+                'toko' => 'Apotek Family Farma',
+                'db' => 'MongoDB',
+            ],
+
+            [
+                'id' => 's2',
+                'toko' => 'Apotek Sehat Bersama',
+                'db' => 'MySQL',
+            ],
+
+            [
+                'id' => 's3',
+                'toko' => 'Apotek Mitra Sehat',
+                'db' => 'PostgreSQL',
+            ],
         ];
 
-        $this->greeting = 'Selamat datang, ' . $this->storeMeta['owner'];
+        $selectedStoreId = request('store');
+
+        $this->selectedStore = collect($this->activeStores)
+            ->firstWhere('id', $selectedStoreId)
+            ?? $this->activeStores[0];
     }
 
     public function groupIsActive(array $items): bool
     {
         foreach ($items as $item) {
-            if (Route::has($item['route']) && request()->routeIs($item['route'])) {
+
+            if (
+                Route::has($item['route']) &&
+                request()->routeIs($item['route'])
+            ) {
                 return true;
             }
         }
@@ -7581,7 +8547,7 @@ class app extends Component
 
     public function render(): View|Closure|string
     {
-        return view('components.user.layout.app');
+        return view('components.admin.layout.app');
     }
 }
 </file>
@@ -7607,8 +8573,8 @@ return new class extends Migration
             $table->timestamp('email_verified_at')->nullable();
             $table->string('password');
             $table->string('role')->default('user');
-            $table->booelan('is_online')->default('false');
-            $table->booelan('is_active')->default('true');
+            $table->boolean('is_online')->default(false);
+            $table->boolean('is_active')->default(true);
             $table->timestamp('last_login')->nullable();
             $table->timestamp('last_logout')->nullable();
             $table->rememberToken();
@@ -8601,6 +9567,37 @@ Route::prefix('user')->name('user.')->group(function () {
 });
 </file>
 
+<file path="app/Http/Controllers/Admin/Concern/RendersAdminPage.php">
+<?php
+
+namespace App\Http\Controllers\Admin\Concern;
+
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+
+trait RendersAdminPage
+{
+    protected function render(Request $request, string $view, array $data = []): Response
+    {
+        $title = $data['title'] ?? 'Dashboard';
+
+        if ($request->hasHeader('X-Partial')) {
+            $content = view($view, $data)->render();
+            return response($content)
+                ->header('Vary', 'X-Partial')
+                ->header('X-Page-Title', $title);
+        }
+
+        // Pakai component class secara langsung
+        return response()
+            ->view('components.admin.layout.app', array_merge($data, [
+                'title' => $title,
+                // Slot diisi lewat view yang di-extend / @slot, atau render partial dulu
+            ]));
+    }
+}
+</file>
+
 <file path="app/Http/Controllers/Admin/Dashboard/DashboardController.php">
 <?php
 
@@ -8671,27 +9668,83 @@ class DashboardController extends Controller
 }
 </file>
 
+<file path="app/View/Components/user/layout/app.php">
+<?php
+
+namespace App\View\Components\user\layout;
+
+use App\Support\User\UserMenu;
+use Closure;
+use Illuminate\Contracts\View\View;
+use Illuminate\Support\Facades\Route;
+use Illuminate\View\Component;
+
+class app extends Component
+{
+    public string $title;
+    public array $menu;
+    public array $storeMeta;
+    public string $greeting;
+
+    public function __construct(string $title = 'Dashboard')
+    {
+        $this->title = $title;
+
+        $roles = session('user.roles', ['gudang', 'pengadaan', 'penjualan', 'keuangan']);
+
+        $this->menu = UserMenu::forRoles($roles);
+
+        $this->storeMeta = [
+            'nama'  => session('user.store_name', 'Toko Anda'),
+            'kota'  => session('user.store_city', '-'),
+            'owner' => session('user.owner_name', 'Pemilik Toko'),
+        ];
+
+        $this->greeting = 'Selamat datang, ' . $this->storeMeta['owner'];
+    }
+
+    public function groupIsActive(array $items): bool
+    {
+        foreach ($items as $item) {
+            if (Route::has($item['route']) && request()->routeIs($item['route'])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function render(): View|Closure|string
+    {
+        return view('components.user.layout.app');
+    }
+}
+</file>
+
 <file path="bootstrap/app.php">
 <?php
 
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
         web: __DIR__ . '/../routes/web.php',
+        api: __DIR__ . '/../routes/api.php',
         commands: __DIR__ . '/../routes/console.php',
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware) {
-        $middleware->api(append: [
-            'role' => \App\Http\Middleware\Admin\RoleGate::class,
-            \App\Http\Middleware\ResolveTenant::class,
+        $middleware->alias([
+            'tenant' => \App\Http\Middleware\ResolveTenant::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
-        //
+        $exceptions->shouldRenderJsonWhen(
+            fn(Request $request, Throwable $e) => $request->is('api/*') || $request->expectsJson()
+        );
     })->create();
 </file>
 

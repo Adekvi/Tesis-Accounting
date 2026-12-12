@@ -1,12 +1,17 @@
 {
     "entity": "pajak_transaksi",
     "location": "tenant",
-    "description": "Detail perhitungan pajak per transaksi penjualan/pengadaan",
+    "description": "Detail perhitungan pajak per transaksi penjualan/pengadaan. Retur dicatat bertanda negatif (dasar_pengenaan & nilai_pajak) sehingga SUM langsung menghasilkan nilai netto.",
     "fields": {
         "id": { "type": "uuid", "primary_key": true },
         "jenis_pajak": {
             "type": "enum",
             "values": ["PPN", "PPh21", "PPh23", "PPh_final"]
+        },
+        "arah": {
+            "type": "enum",
+            "values": ["masukan", "keluaran"],
+            "nullable": true
         },
         "transaksi_id": { "type": "uuid" },
         "dasar_pengenaan": { "type": "decimal", "precision": 18, "scale": 2 },

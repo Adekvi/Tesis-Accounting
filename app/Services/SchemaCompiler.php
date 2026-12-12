@@ -11,8 +11,19 @@ use MongoDB\Laravel\Schema\Builder as MongoSchemaBuilder;
  * Menerjemahkan 1 skema kanonik (database/schema/canonical/*.json) menjadi:
  * - CREATE TABLE nyata di MySQL/PostgreSQL (compileSql), atau
  * - createCollection + $jsonSchema validator di MongoDB (compileMongo)
- * Keduanya dijalankan pada koneksi 'tenant' yang sudah di-bind sebelumnya
- * (lihat ResolveTenant::bindTenantConnection / ProvisionTenant::bindTenantConnection).
+ * Keduanya dijalankan pada koneksi 'tenant' yang sudah di-bind sebelumnya.
+ *
+ * ATURAN PEMETAAN FISIK (canonical -> engine) — bahan bab desain tesis:
+ *  1. uuid/string/enum  -> varchar/enum (SQL)      | bsonType string (+ daftar enum)
+ *  2. decimal           -> DECIMAL(p,s) (SQL)      | bsonType decimal (Decimal128) SAJA,
+ *                          tidak boleh double/int agar uang tidak pernah float
+ *  3. date/datetime     -> DATE/DATETIME (SQL)     | bsonType date
+ *  4. nullable          -> NULL (SQL)              | bsonType + 'null' (dan 'null' di enum)
+ *  5. primary key 'id'  -> kolom id (SQL)          | field _id (MongoDB). Paket
+ *                          laravel-mongodb 5.x otomatis mengubah key root 'id' menjadi
+ *                          '_id' saat insert dan membaliknya saat baca, jadi validator
+ *                          harus mendeklarasikan _id (bukan id).
+ *  6. primary key lain  -> PRIMARY KEY (SQL)       | field biasa + unique index
  */
 class SchemaCompiler
 {
@@ -49,8 +60,7 @@ class SchemaCompiler
             $column->nullable();
         }
 
-        // Catatan: primary_key majemuk (composite) belum ditangani di sini,
-        // untuk kasus akun.kode_akun ini cukup karena primary key tunggal.
+        // Catatan: primary_key majemuk (composite) belum ditangani di sini.
         if (! empty($def['primary_key'])) {
             $table->primary($name);
         }
@@ -69,20 +79,24 @@ class SchemaCompiler
         $required = [];
 
         foreach ($schema['fields'] as $name => $def) {
-            $properties[$name] = $this->mongoBsonType($def);
+            $physical = $this->mongoFieldName($name, $def);
 
+            $properties[$physical] = $this->mongoBsonType($def);
+
+            // Primary key TETAP wajib; hanya field nullable yang boleh tidak ada.
             if (empty($def['nullable'])) {
-                $required[] = $name;
+                $required[] = $physical;
             }
         }
 
         $mongoSchema->create($entity, function (MongoBlueprint $collection) use ($schema) {
             foreach ($schema['fields'] as $name => $def) {
-                if (! empty($def['primary_key'])) {
+                // _id sudah otomatis unik; primary key lain butuh unique index.
+                if (! empty($def['primary_key']) && $this->mongoFieldName($name, $def) !== '_id') {
                     $collection->unique($name);
                 }
             }
-        }, options: [
+        }, [
             'validator' => [
                 '$jsonSchema' => [
                     'bsonType' => 'object',
@@ -90,40 +104,40 @@ class SchemaCompiler
                     'properties' => $properties,
                 ],
             ],
+            // 'moderate': dokumen lama (sebelum validator dipasang) tidak divalidasi ulang saat diupdate.
             'validationLevel' => 'moderate',
             'validationAction' => 'error',
         ]);
     }
 
+    /** Nama field fisik di MongoDB: primary key bernama 'id' dipetakan ke '_id'. */
+    protected function mongoFieldName(string $name, array $def): string
+    {
+        return ($name === 'id' && ! empty($def['primary_key'])) ? '_id' : $name;
+    }
+
     /**
-     * Field yang nullable diberi bsonType tambahan 'null', karena MongoDB
-     * menganggap nilai null sebagai tipe BSON tersendiri — bukan otomatis
-     * cocok dengan bsonType 'string'/'int'/dst. Tanpa ini, insert dengan
-     * nilai null pada field nullable (mis. kode_induk pada akun induk teratas)
-     * akan DITOLAK validator meski field-nya memang boleh kosong.
+     * Field nullable diberi bsonType tambahan 'null' (MongoDB menganggap null tipe
+     * tersendiri). Field enum membawa daftar nilai yang diizinkan (+ null bila
+     * nullable) supaya nilai di luar enum DITOLAK seperti di SQL.
      */
     protected function mongoBsonType(array $def): array
     {
         $base = match ($def['type']) {
             'uuid', 'string', 'enum' => 'string',
-            'decimal' => ['double', 'decimal', 'int', 'long'],
+            'decimal' => 'decimal', // Decimal128 saja — uang tidak boleh double/int
             'date', 'datetime' => 'date',
             'boolean' => 'bool',
             'integer' => 'int',
             default => 'string',
         };
 
-        $types = is_array($base) ? $base : [$base];
-        if (! empty($def['nullable'])) {
-            $types[] = 'null';
-        }
+        $nullable = ! empty($def['nullable']);
+        $result = ['bsonType' => $nullable ? [$base, 'null'] : $base];
 
-        $result = ['bsonType' => count($types) === 1 ? $types[0] : $types];
-
-        // Tambahan: field enum harus membawa daftar nilai yang diizinkan
         if ($def['type'] === 'enum' && isset($def['values'])) {
             $values = $def['values'];
-            if (! empty($def['nullable'])) {
+            if ($nullable) {
                 $values[] = null;
             }
             $result['enum'] = $values;

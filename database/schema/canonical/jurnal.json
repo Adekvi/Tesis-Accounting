@@ -1,9 +1,10 @@
 {
     "entity": "jurnal",
     "location": "tenant",
-    "description": "Entri jurnal double-entry per toko",
+    "description": "Entri jurnal double-entry per toko (1 baris per sisi debit/kredit; baris dengan nomor_jurnal sama harus seimbang)",
     "fields": {
         "id": { "type": "uuid", "primary_key": true },
+        "nomor_jurnal": { "type": "uuid" },
         "tanggal": { "type": "date" },
         "kode_akun": { "type": "string", "ref": "akun.kode_akun" },
         "debit": { "type": "decimal", "precision": 18, "scale": 2 },
@@ -15,10 +16,12 @@
                 "pembelian",
                 "penjualan",
                 "retur",
+                "pelunasan",
                 "manual",
                 "tutup_buku"
             ]
         },
-        "referensi_id": { "type": "uuid", "nullable": true }
+        "referensi_id": { "type": "uuid", "nullable": true },
+        "status": { "type": "enum", "values": ["posted", "reversed"] }
     }
 }

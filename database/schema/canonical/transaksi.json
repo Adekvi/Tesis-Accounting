@@ -1,0 +1,36 @@
+{
+    "entity": "transaksi",
+    "location": "tenant",
+    "description": "Header transaksi operasional (pembelian, penjualan, retur, pelunasan) sebagai sumber jurnal dan pajak",
+    "fields": {
+        "id": { "type": "uuid", "primary_key": true },
+        "tanggal": { "type": "date" },
+        "jenis": {
+            "type": "enum",
+            "values": [
+                "pembelian",
+                "penjualan",
+                "retur_beli",
+                "retur_jual",
+                "pelunasan_beli",
+                "pelunasan_jual"
+            ]
+        },
+        "metode_bayar": {
+            "type": "enum",
+            "values": ["cash", "transfer", "kredit"]
+        },
+        "subtotal": { "type": "decimal", "precision": 18, "scale": 2 },
+        "ppn": { "type": "decimal", "precision": 18, "scale": 2 },
+        "total": { "type": "decimal", "precision": 18, "scale": 2 },
+        "hpp": {
+            "type": "decimal",
+            "precision": 18,
+            "scale": 2,
+            "nullable": true
+        },
+        "pihak": { "type": "string", "length": 100, "nullable": true },
+        "keterangan": { "type": "string", "length": 255, "nullable": true },
+        "status": { "type": "enum", "values": ["posted", "reversed"] }
+    }
+}
